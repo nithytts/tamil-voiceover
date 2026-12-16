@@ -37,6 +37,12 @@ VOICES = {
     "Shubh": ("Male", "general use", V3, "shubh"),
 }
 AUTO = "Let the agent decide"
+MINE = "mine:"  # prefix for cloned voices, followed by the Sarvam voice ID
+CLONE_PIECE = 900  # voice cloning accepts 1,000 characters per request
+LANGUAGES = {"Tamil": "ta-IN", "English": "en-IN", "Hindi": "hi-IN", "Telugu": "te-IN"}
+READ_THIS = ("வணக்கம்! எப்படி இருக்கீங்க? இன்னைக்கு நான் உங்களுக்கு ஒரு நல்ல விஷயம் சொல்லப் "
+             "போறேன். காலையில எழுந்ததும் ஒரு நல்ல காபி, பக்கத்துல நம்ம குடும்பம், "
+             "அதுவே ஒரு பெரிய சந்தோஷம். நீங்களும் இப்படித்தானே நினைக்கிறீங்க?")
 SAMPLE = ("வணக்கம்! காய்கறி வாங்க இனி வெளியே போக வேண்டாம். Fresh-ஆ, உங்க வீட்டுக்கே "
           "வந்துடும். இப்பவே order பண்ணுங்க!")
 RULES = """You plan Tamil voiceovers. Reply in exactly this format:
@@ -89,18 +95,18 @@ def stamp(t):
     return f"{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}"
 
 
-def split_pieces(script):
+def split_pieces(script, limit=PIECE):
     """Group sentences into long pieces; each piece is a list of sentences."""
     pieces, size = [[]], 0
     for paragraph in re.split(r"\n+", script):
         for line in re.split(r"(?<=[.!?])\s+", paragraph.strip()):
             while line:
                 cut = len(line)
-                if cut > PIECE:
-                    cut = line.rfind(" ", 0, PIECE)
-                    cut = cut if cut > 0 else PIECE
+                if cut > limit:
+                    cut = line.rfind(" ", 0, limit)
+                    cut = cut if cut > 0 else limit
                 part, line = line[:cut], line[cut:].strip()
-                if pieces[-1] and size + len(part) + 1 > PIECE:
+                if pieces[-1] and size + len(part) + 1 > limit:
                     pieces.append([])
                     size = 0
                 pieces[-1].append(part)
@@ -110,13 +116,58 @@ def split_pieces(script):
 
 def speak(text, voice, pace=1.0, temperature=0.6):
     """Return raw 16-bit mono audio for one piece of text."""
-    _, _, model, speaker = VOICES[voice]
-    r = get_client().text_to_speech.convert(
-        text=text, language_code="ta-IN", model=model, speaker=speaker,
-        speech_sample_rate=RATE, enable_preprocessing=True,
-        pace=pace, temperature=temperature)
-    with wave.open(io.BytesIO(base64.b64decode(r.audios[0]))) as w:
+    if voice.startswith(MINE):
+        r = get_client().voice_cloning.convert(
+            text=text, voice_id=voice.removeprefix(MINE), language_code="ta-IN",
+            pace=pace, speech_sample_rate=RATE, output_audio_codec="wav",
+            enable_qc=True, enable_text_normalization=True)
+        audio = r.audio_b64
+    else:
+        _, _, model, speaker = VOICES[voice]
+        r = get_client().text_to_speech.convert(
+            text=text, language_code="ta-IN", model=model, speaker=speaker,
+            speech_sample_rate=RATE, enable_preprocessing=True,
+            pace=pace, temperature=temperature)
+        audio = r.audios[0]
+    with wave.open(io.BytesIO(base64.b64decode(audio))) as w:
+        if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, RATE):
+            raise RuntimeError("Sarvam returned an unexpected audio format.")
         return w.readframes(w.getnframes())
+
+
+def load_my_voices():
+    """Cloned voices live in the Sarvam account, so they survive app restarts."""
+    found = get_client().voice_cloning.list_voices(limit=200).data.voices
+    st.session_state.mine = {MINE + v.id: v.name for v in found}
+
+
+def add_my_voice(clip, name, language):
+    """Clean up the clip, then save it as a voice in the Sarvam account."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = Path(tmp, "in"), Path(tmp, "out.wav")
+        src.write_bytes(clip)
+        done = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(src),
+             "-vn", "-t", "15", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(dst)])
+        if done.returncode or not dst.exists():
+            raise RuntimeError("That file could not be read as audio.")
+        with wave.open(str(dst)) as w:
+            seconds = w.getnframes() / w.getframerate()
+        if seconds < 8:
+            raise RuntimeError(f"The sample is only {seconds:.0f} seconds. "
+                               "Please use 10 to 15 seconds.")
+        made = get_client().voice_cloning.create_voice(
+            file=("sample.wav", dst.read_bytes(), "audio/wav"), name=name, language=language)
+    key = MINE + made.data.voice_id
+    st.session_state.mine = {key: name, **st.session_state.mine}
+    st.session_state.next_voice = key
+
+
+def remove_my_voice(key):
+    get_client().voice_cloning.delete_voice(key.removeprefix(MINE))
+    st.session_state.mine.pop(key, None)
+    if st.session_state.voice == key:
+        st.session_state.next_voice = AUTO
 
 
 @st.cache_data(show_spinner=False)
@@ -127,7 +178,7 @@ def sample(voice):
 
 def record(script, voice, pace, temperature, progress):
     """Return (mp3 bytes, srt text). Caption times are estimated from sentence length."""
-    pieces = split_pieces(script)
+    pieces = split_pieces(script, CLONE_PIECE if voice.startswith(MINE) else PIECE)
     pcm, srt, clock = [], [], 0.0
     for i, piece in enumerate(pieces):
         progress.progress(i / len(pieces), f"Recording {i + 1} of {len(pieces)}")
@@ -162,6 +213,8 @@ def new_plan(request):
 
 
 def label(voice):
+    if voice.startswith(MINE):
+        return f"My voice: {st.session_state.mine.get(voice, 'removed')}"
     return voice if voice == AUTO else f"{voice}: {VOICES[voice][0].lower()}, {VOICES[voice][1]}"
 
 
@@ -216,7 +269,46 @@ login()
 topic = st.text_area(
     "What is the voiceover about?", key="topic",
     placeholder="Ad for Eptomart fresh vegetables, home delivery in Chennai, female voice")
-st.selectbox("Voice", [AUTO, *VOICES], format_func=label, key="voice")
+if "mine" not in st.session_state:
+    st.session_state.mine = {}
+    attempt("Loading your voices...", load_my_voices)
+if "next_voice" in st.session_state:  # set before the menu below is drawn
+    st.session_state.voice = st.session_state.pop("next_voice")
+st.selectbox("Voice", [AUTO, *st.session_state.mine, *VOICES], format_func=label, key="voice")
+
+with st.expander("Add my own voice"):
+    if note := st.session_state.pop("note", None):
+        st.success(note)
+    st.caption("Record 10 to 15 seconds in a quiet room. Speak the way you want the "
+               "voiceover to sound, because the app copies your pace and energy.")
+    st.markdown(f"**You can read this:** {READ_THIS}")
+    recorded = st.audio_input("Record")
+    uploaded = st.file_uploader("Or choose an audio file",
+                                type=["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus"])
+    voice_name = st.text_input("Name for this voice", max_chars=100)
+    spoken = st.selectbox("Language spoken in the sample", list(LANGUAGES))
+    allowed = st.checkbox("This is my own voice, or the speaker has given me permission "
+                          "to copy it.")
+    if st.button("Save voice", type="primary", width="stretch"):
+        clip_file = recorded or uploaded
+        if not clip_file:
+            st.warning("Record or choose a sample first.")
+        elif not voice_name.strip():
+            st.warning("Give the voice a name.")
+        elif not allowed:
+            st.warning("Please tick the permission box first.")
+        elif attempt("Saving your voice...", lambda: add_my_voice(
+                clip_file.getvalue(), voice_name.strip(), LANGUAGES[spoken])):
+            st.session_state.note = f"{voice_name.strip()} is saved and selected."
+            st.rerun()
+    if st.session_state.mine:
+        st.divider()
+        old = st.selectbox("Delete a saved voice", list(st.session_state.mine),
+                           format_func=label, index=None, placeholder="Choose a voice")
+        if old and st.button("Delete permanently", width="stretch"):
+            if attempt("Deleting...", lambda: remove_my_voice(old)):
+                st.session_state.note = "Voice deleted."
+                st.rerun()
 
 with st.expander("Listen to the voices"):
     st.caption("Tap a voice to hear it. Each new sample uses a little Sarvam credit.")
@@ -247,12 +339,14 @@ if "script" in st.session_state:
                    f"{st.session_state.reason}")
     else:
         voice = st.session_state.voice
-        st.caption(f"Using your choice: **{voice}** ({VOICES[voice][0].lower()})")
+        st.caption(f"Using your choice: **{label(voice)}**")
     st.text_area("Script (you can edit it)", key="script", height=260)
 
     pace = st.slider("Speed", 0.8, 1.2, 1.0, 0.05)
-    temperature = st.slider("Expression", 0.3, 0.9, 0.6, 0.1,
-                            help="Lower is steadier, higher is livelier.")
+    temperature = 0.6
+    if not voice.startswith(MINE):  # a cloned voice copies the sample's expression
+        temperature = st.slider("Expression", 0.3, 0.9, 0.6, 0.1,
+                                help="Lower is steadier, higher is livelier.")
 
     if st.button("Record", type="primary", width="stretch") and has_text(
             st.session_state.script):
