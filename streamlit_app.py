@@ -19,20 +19,35 @@ from sarvamai import SarvamAI
 
 RATE = 48000
 GAP = 0.25  # seconds between sentences
+V3, V4 = "bulbul:v3", "bulbul:v4-flash"
+# name: (gender, description, model, speaker)
 VOICES = {
-    "FEMALE": ("Female (Ishita)", "bulbul:v3", "ishita"),
-    "MALE_AD": ("Male, advert (Aravind)", "bulbul:v4-flash", "aravind_ta_ads"),
-    "MALE_STORY": ("Male, narration (Vijay)", "bulbul:v4-flash", "vijay_ta_narration"),
+    "Ishita": ("Female", "Sarvam's pick for Tamil", V3, "ishita"),
+    "Ritu": ("Female", "Sarvam's pick for Tamil", V3, "ritu"),
+    "Priya": ("Female", "general use", V3, "priya"),
+    "Roopa": ("Female", "general use", V3, "roopa"),
+    "Pooja": ("Female", "general use", V3, "pooja"),
+    "Aravind": ("Male", "Tamil adverts", V4, "aravind_ta_ads"),
+    "Vijay": ("Male", "Tamil narration", V4, "vijay_ta_narration"),
+    "Gokul": ("Male", "Tamil narration", V4, "gokul_ta_narration"),
+    "Thriller": ("Male", "Tamil suspense, by Aravind", V4, "aravind_ta_suspense"),
+    "Ratan": ("Male", "Sarvam's pick for Tamil", V3, "ratan"),
+    "Rohan": ("Male", "Sarvam's pick for Tamil", V3, "rohan"),
+    "Shubh": ("Male", "general use", V3, "shubh"),
 }
+AUTO = "Let the agent decide"
+SAMPLE = "வணக்கம்! புதிய காய்கறிகள், இப்போது உங்கள் வீட்டு வாசலில். இன்றே ஆர்டர் செய்யுங்கள்!"
 RULES = """You plan Tamil voiceovers. Reply in exactly this format:
-VOICE: FEMALE or MALE_AD or MALE_STORY
+VOICE: one name from the list
 REASON: a few words in English
 SCRIPT:
 the words to speak
 
-Voice: if the user asks for a female or male voice, always obey.
+Voices:
+""" + "\n".join(f"{n}: {v[0]}, {v[1]}" for n, v in VOICES.items()) + """
+
+Voice: if the user names a voice, or asks for a female or male voice, always obey.
 Otherwise choose what suits the audience and message.
-MALE_AD is for promotions, MALE_STORY for explaining or stories.
 Script: natural spoken Tamil, Tamil letters only, including brand names.
 Write numbers and prices as Tamil words. Short sentences. No emojis.
 About 30 seconds (60 words) unless the user says otherwise.
@@ -44,18 +59,18 @@ def get_client():
 
 
 def plan(request):
-    """Return (voice key, reason, script)."""
+    """Return (voice name, reason, script)."""
     messages = [{"role": "system", "content": RULES},
                 {"role": "user", "content": request}]
     for _ in range(3):
         reply = get_client().chat.completions(
             model="sarvam-105b-conversations", messages=messages, max_tokens=3000,
         ).choices[0].message.content or ""
-        voice = re.search(r"VOICE:\W*(FEMALE|MALE_AD|MALE_STORY)\b", reply)
+        voice = re.search(rf"VOICE:\W*({'|'.join(VOICES)})\b", reply, re.I)
         reason = re.search(r"REASON:\s*(.+)", reply)
         script = re.search(r"SCRIPT:\W*?\n(.+)", reply, re.S)
         if voice and script:
-            return voice[1], reason[1].strip() if reason else "", script[1].strip()
+            return voice[1].capitalize(), reason[1].strip() if reason else "", script[1].strip()
     raise RuntimeError("No usable script came back. Please try again.")
 
 
@@ -78,44 +93,67 @@ def split_lines(script):
     return out
 
 
+def speak(text, voice):
+    """Return raw 16-bit mono audio for one piece of text."""
+    _, _, model, speaker = VOICES[voice]
+    r = get_client().text_to_speech.convert(
+        text=text, language_code="ta-IN", model=model, speaker=speaker,
+        speech_sample_rate=RATE, enable_preprocessing=True)
+    with wave.open(io.BytesIO(base64.b64decode(r.audios[0]))) as w:
+        return w.readframes(w.getnframes())
+
+
+@st.cache_data(show_spinner=False)
+def sample(voice):
+    """Each voice's sample is paid for once, then reused until the app restarts."""
+    return to_mp3(speak(SAMPLE, voice))
+
+
 def record(script, voice, progress):
     """Return (mp3 bytes, srt text)."""
-    _, model, speaker = VOICES[voice]
-    client, lines = get_client(), split_lines(script)
+    lines = split_lines(script)
     pcm, srt, clock = [], [], 0.0
     for i, line in enumerate(lines, 1):
         progress.progress((i - 1) / len(lines), f"Recording {i} of {len(lines)}")
-        r = client.text_to_speech.convert(
-            text=line, language_code="ta-IN", model=model, speaker=speaker,
-            speech_sample_rate=RATE, enable_preprocessing=True)
-        with wave.open(io.BytesIO(base64.b64decode(r.audios[0]))) as w:
-            part = w.readframes(w.getnframes())
+        part = speak(line, voice)
         end = clock + len(part) / 2 / RATE
         srt.append(f"{i}\n{stamp(clock)} --> {stamp(end)}\n{line}\n")
         pcm += [part, b"\0\0" * int(GAP * RATE)]
         clock = end + GAP
     progress.progress(1.0, "Finishing")
+    return to_mp3(b"".join(pcm)), "\n".join(srt)
+
+
+def to_mp3(pcm):
     with tempfile.TemporaryDirectory() as tmp:
         raw, mp3 = Path(tmp, "a.raw"), Path(tmp, "a.mp3")
-        raw.write_bytes(b"".join(pcm))
+        raw.write_bytes(pcm)
         subprocess.run(
             [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
              "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", str(raw),
              "-af", "loudnorm=I=-16:TP=-1.5", "-ar", str(RATE), "-b:a", "192k",
              str(mp3)], check=True)
-        return mp3.read_bytes(), "\n".join(srt)
+        return mp3.read_bytes()
 
 
 def new_plan(request):
     voice, reason, script = plan(request)
-    st.session_state.update(voice=voice, reason=reason, script=script)
+    st.session_state.update(picked=voice, reason=reason, script=script)
     st.session_state.pop("result", None)
 
 
-def attempt(label, work):
+def label(voice):
+    return voice if voice == AUTO else f"{voice}: {VOICES[voice][0].lower()}, {VOICES[voice][1]}"
+
+
+def choose(voice):
+    st.session_state.voice = voice
+
+
+def attempt(message, work):
     """Run a step and show problems in plain words."""
     try:
-        with st.spinner(label):
+        with st.spinner(message):
             work()
         return True
     except Exception as e:
@@ -159,6 +197,21 @@ login()
 topic = st.text_area(
     "What is the voiceover about?", key="topic",
     placeholder="Ad for Eptomart fresh vegetables, home delivery in Chennai, female voice")
+st.selectbox("Voice", [AUTO, *VOICES], format_func=label, key="voice")
+
+with st.expander("Listen to the voices"):
+    st.caption("Tap a voice to hear it. Each new sample uses a little Sarvam credit.")
+    gender = st.radio("Show", ["Female", "Male"], horizontal=True)
+    for name in [n for n, v in VOICES.items() if v[0] == gender]:
+        if st.button(f"▶ {name}: {VOICES[name][1]}", key=f"play_{name}", width="stretch"):
+            st.session_state.playing = name
+        if st.session_state.get("playing") == name:
+            clip = []
+            if attempt("Loading sample...", lambda n=name: clip.append(sample(n))):
+                st.audio(clip[0], format="audio/mpeg")
+                st.button(f"Use {name}", key=f"use_{name}", type="primary",
+                          width="stretch", on_click=choose, args=(name,))
+
 if st.button("Write script", type="primary", width="stretch") and has_text(topic):
     attempt("Writing...", lambda: new_plan(topic))
 
@@ -166,11 +219,16 @@ if "script" in st.session_state:
     change = st.text_input("Ask for a change", placeholder="Make it shorter")
     if st.button("Rewrite", width="stretch") and has_text(change):
         attempt("Rewriting...", lambda: new_plan(
-            f"Original request: {topic}\n\nCurrent voice: {st.session_state.voice}\n"
+            f"Original request: {topic}\n\nCurrent voice: {st.session_state.picked}\n"
             f"Current script:\n{st.session_state.script}\n\nChange this: {change}"))
 
-    st.selectbox("Voice", list(VOICES), format_func=lambda v: VOICES[v][0], key="voice")
-    st.caption(f"Agent's reason: {st.session_state.reason}")
+    if st.session_state.voice == AUTO:
+        voice = st.session_state.picked
+        st.caption(f"The agent chose **{voice}** ({VOICES[voice][0].lower()}): "
+                   f"{st.session_state.reason}")
+    else:
+        voice = st.session_state.voice
+        st.caption(f"Using your choice: **{voice}** ({VOICES[voice][0].lower()})")
     st.text_area("Script (you can edit it)", key="script", height=260)
 
     if st.button("Record", type="primary", width="stretch") and has_text(
@@ -179,7 +237,7 @@ if "script" in st.session_state:
 
         def work():
             st.session_state.result = record(
-                st.session_state.script, st.session_state.voice, bar)
+                st.session_state.script, voice, bar)
         attempt("Recording...", work)
         bar.empty()
 
