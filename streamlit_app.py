@@ -18,7 +18,8 @@ import streamlit as st
 from sarvamai import SarvamAI
 
 RATE = 48000
-GAP = 0.25  # seconds between sentences
+GAP = 0.3  # seconds between recorded pieces
+PIECE = 1500  # characters sent together; whole passages flow better than single lines
 V3, V4 = "bulbul:v3", "bulbul:v4-flash"
 # name: (gender, description, model, speaker)
 VOICES = {
@@ -36,7 +37,8 @@ VOICES = {
     "Shubh": ("Male", "general use", V3, "shubh"),
 }
 AUTO = "Let the agent decide"
-SAMPLE = "வணக்கம்! புதிய காய்கறிகள், இப்போது உங்கள் வீட்டு வாசலில். இன்றே ஆர்டர் செய்யுங்கள்!"
+SAMPLE = ("வணக்கம்! காய்கறி வாங்க இனி வெளியே போக வேண்டாம். Fresh-ஆ, உங்க வீட்டுக்கே "
+          "வந்துடும். இப்பவே order பண்ணுங்க!")
 RULES = """You plan Tamil voiceovers. Reply in exactly this format:
 VOICE: one name from the list
 REASON: a few words in English
@@ -48,8 +50,16 @@ Voices:
 
 Voice: if the user names a voice, or asks for a female or male voice, always obey.
 Otherwise choose what suits the audience and message.
-Script: natural spoken Tamil, Tamil letters only, including brand names.
-Write numbers and prices as Tamil words. Short sentences. No emojis.
+Script: write the way people in Chennai really talk, as if telling a friend.
+- Use everyday spoken forms, never bookish ones: உங்க not உங்கள்,
+  பண்ணுங்க not செய்யுங்கள், இருக்கு not இருக்கிறது, வேணும் not வேண்டும்,
+  வாங்குங்க not வாங்குங்கள், இப்பவே not இப்பொழுதே.
+- Tamil words in Tamil letters. Brand names and common English words
+  in English letters: Eptomart, order, fresh, delivery, app.
+- Numbers and prices as digits: 50, ₹100.
+- Link ideas so one sentence leads to the next. Mix short and medium
+  sentences, with commas where a speaker would breathe.
+- No emojis, headings or lists.
 About 30 seconds (60 words) unless the user says otherwise.
 Use only facts the user gave. Never invent prices or offers."""
 
@@ -79,26 +89,32 @@ def stamp(t):
     return f"{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}"
 
 
-def split_lines(script):
-    out = []
-    for line in re.split(r"(?<=[.!?])\s+|\n+", script):
-        line = line.strip()
-        while len(line) > 2000:  # API limit is 2,500 characters
-            cut = line.rfind(" ", 0, 2000)
-            cut = cut if cut > 0 else 2000
-            out.append(line[:cut])
-            line = line[cut:].strip()
-        if line:
-            out.append(line)
-    return out
+def split_pieces(script):
+    """Group sentences into long pieces; each piece is a list of sentences."""
+    pieces, size = [[]], 0
+    for paragraph in re.split(r"\n+", script):
+        for line in re.split(r"(?<=[.!?])\s+", paragraph.strip()):
+            while line:
+                cut = len(line)
+                if cut > PIECE:
+                    cut = line.rfind(" ", 0, PIECE)
+                    cut = cut if cut > 0 else PIECE
+                part, line = line[:cut], line[cut:].strip()
+                if pieces[-1] and size + len(part) + 1 > PIECE:
+                    pieces.append([])
+                    size = 0
+                pieces[-1].append(part)
+                size += len(part) + 1
+    return [p for p in pieces if p]
 
 
-def speak(text, voice):
+def speak(text, voice, pace=1.0, temperature=0.6):
     """Return raw 16-bit mono audio for one piece of text."""
     _, _, model, speaker = VOICES[voice]
     r = get_client().text_to_speech.convert(
         text=text, language_code="ta-IN", model=model, speaker=speaker,
-        speech_sample_rate=RATE, enable_preprocessing=True)
+        speech_sample_rate=RATE, enable_preprocessing=True,
+        pace=pace, temperature=temperature)
     with wave.open(io.BytesIO(base64.b64decode(r.audios[0]))) as w:
         return w.readframes(w.getnframes())
 
@@ -109,17 +125,20 @@ def sample(voice):
     return to_mp3(speak(SAMPLE, voice))
 
 
-def record(script, voice, progress):
-    """Return (mp3 bytes, srt text)."""
-    lines = split_lines(script)
+def record(script, voice, pace, temperature, progress):
+    """Return (mp3 bytes, srt text). Caption times are estimated from sentence length."""
+    pieces = split_pieces(script)
     pcm, srt, clock = [], [], 0.0
-    for i, line in enumerate(lines, 1):
-        progress.progress((i - 1) / len(lines), f"Recording {i} of {len(lines)}")
-        part = speak(line, voice)
-        end = clock + len(part) / 2 / RATE
-        srt.append(f"{i}\n{stamp(clock)} --> {stamp(end)}\n{line}\n")
+    for i, piece in enumerate(pieces):
+        progress.progress(i / len(pieces), f"Recording {i + 1} of {len(pieces)}")
+        part = speak(" ".join(piece), voice, pace, temperature)
+        seconds, total = len(part) / 2 / RATE, sum(map(len, piece))
+        for line in piece:
+            end = clock + seconds * len(line) / total
+            srt.append(f"{len(srt) + 1}\n{stamp(clock)} --> {stamp(end)}\n{line}\n")
+            clock = end
         pcm += [part, b"\0\0" * int(GAP * RATE)]
-        clock = end + GAP
+        clock += GAP
     progress.progress(1.0, "Finishing")
     return to_mp3(b"".join(pcm)), "\n".join(srt)
 
@@ -231,13 +250,17 @@ if "script" in st.session_state:
         st.caption(f"Using your choice: **{voice}** ({VOICES[voice][0].lower()})")
     st.text_area("Script (you can edit it)", key="script", height=260)
 
+    pace = st.slider("Speed", 0.8, 1.2, 1.0, 0.05)
+    temperature = st.slider("Expression", 0.3, 0.9, 0.6, 0.1,
+                            help="Lower is steadier, higher is livelier.")
+
     if st.button("Record", type="primary", width="stretch") and has_text(
             st.session_state.script):
         bar = st.progress(0.0)
 
         def work():
             st.session_state.result = record(
-                st.session_state.script, voice, bar)
+                st.session_state.script, voice, pace, temperature, bar)
         attempt("Recording...", work)
         bar.empty()
 
